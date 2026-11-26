@@ -106,6 +106,33 @@
             transform: scale(0.96);
             transition: transform 0.08s ease;
         }
+
+        /* Paparan Rak Produk Boleh Diseret (Horizontal Drag / Swipe) */
+        .pos-products-shelf {
+            grid-auto-flow: column;
+            grid-template-rows: repeat(1, minmax(0, 1fr));
+            grid-auto-columns: minmax(195px, 215px);
+            -webkit-overflow-scrolling: touch;
+            scroll-behavior: smooth;
+        }
+        @media (min-width: 640px) {
+            .pos-products-shelf {
+                grid-auto-columns: minmax(215px, 235px);
+            }
+        }
+        @media (min-width: 768px) and (min-height: 680px) {
+            .pos-products-shelf {
+                grid-template-rows: repeat(2, minmax(0, 1fr));
+                grid-auto-columns: minmax(225px, 245px);
+            }
+        }
+        .pos-drag-scroll {
+            cursor: grab;
+        }
+        .pos-drag-scroll.is-dragging {
+            cursor: grabbing;
+            scroll-behavior: auto;
+        }
     </style>
 </head>
 <body class="h-screen flex flex-col overflow-hidden text-slate-800">
@@ -224,8 +251,24 @@
                     <!-- Dijana secara dinamik oleh JS -->
                 </div>
 
-                <!-- Grid Senarai Produk -->
-                <div id="pos-products-grid" class="flex-1 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3 content-start pr-1 pb-4">
+                <!-- Bar Petunjuk & Kawalan Seret Produk -->
+                <div class="flex items-center justify-between text-xs text-slate-500 px-1 shrink-0">
+                    <span class="font-semibold flex items-center gap-1.5">
+                        <i class="fa-solid fa-hand-pointer text-brand-600"></i>
+                        <span>Seret kiri / kanan untuk lihat produk (<span id="pos-visible-count" class="font-bold text-slate-700">0</span> item)</span>
+                    </span>
+                    <div class="flex items-center gap-1.5">
+                        <button type="button" onclick="scrollPosShelf(-1)" title="Seret ke Kiri" class="btn-touch w-7 h-7 rounded-lg bg-white border border-slate-200 hover:bg-brand-50 text-slate-700 flex items-center justify-center shadow-xs">
+                            <i class="fa-solid fa-chevron-left text-[11px]"></i>
+                        </button>
+                        <button type="button" onclick="scrollPosShelf(1)" title="Seret ke Kanan" class="btn-touch w-7 h-7 rounded-lg bg-white border border-slate-200 hover:bg-brand-50 text-slate-700 flex items-center justify-center shadow-xs">
+                            <i class="fa-solid fa-chevron-right text-[11px]"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Grid Senarai Produk (Boleh Diseret Melintang) -->
+                <div id="pos-products-grid" class="pos-products-shelf pos-drag-scroll flex-1 min-h-0 overflow-x-auto overflow-y-hidden grid gap-3.5 pb-2 pr-2">
                     <!-- Kad Produk Dijana oleh JS -->
                 </div>
             </div>
@@ -1155,176 +1198,188 @@
         window.onload = async function() {
             checkLockScreenStatus();
             startLiveClock();
+            initPosHorizontalDrag();
             try {
                 await initDatabase();
                 await loadInitialData();
                 applyStoreSettingsToUI();
+                loadSettingsToForm();
+                populateCategorySelects();
                 renderCategoryBar();
                 renderPosProducts();
                 updateCartUI();
 
-                // Auto-Pull: Tarik data produk, stok dan kategori terkini dari Google Sheets semasa aplikasi dibuka
+                // Auto-Pull: Tarik data terkini dari Google Sheets semasa aplikasi dibuka
                 if (state.settings.gsAutoSync) {
                     pullFromGoogleSheet(true);
                 }
             } catch (err) {
-                console.error(err);
-                showToast('Gagal memuatkan pangkalan data tempatan.', 'error');
+                console.error('Gagal memulakan pangkalan data:', err);
+                showToast('Ralat memuatkan pangkalan data tempatan.', 'error');
             }
         };
 
         async function loadInitialData() {
-            // Muatkan Kategori
-            let cats = await dbGetAll('categories');
-            if (cats.length === 0) {
-                for (const c of DEFAULT_CATEGORIES) {
-                    await dbPut('categories', c);
-                }
-                cats = DEFAULT_CATEGORIES;
-            }
-            state.categories = cats;
+            const [products, categories, transactions, settingsList] = await Promise.all([
+                dbGetAll('products'),
+                dbGetAll('categories'),
+                dbGetAll('transactions'),
+                dbGetAll('settings')
+            ]);
 
-            // Muatkan Produk
-            let prods = await dbGetAll('products');
-            if (prods.length === 0 && !localStorage.getItem('74gs_initialized')) {
-                for (const p of SAMPLE_PRODUCTS) {
-                    await dbPut('products', p);
-                }
-                prods = SAMPLE_PRODUCTS;
-                localStorage.setItem('74gs_initialized', 'true');
-            }
-            state.products = prods;
-
-            // Muatkan Transaksi
-            const txs = await dbGetAll('transactions');
-            state.transactions = txs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
-
-            // Muatkan Tetapan & pastikan DEFAULT_GS_URL serta gsAutoSync: true sentiasa aktif
-            const sets = await dbGetAll('settings');
-            if (sets.length > 0) {
+            if (settingsList && settingsList.length > 0) {
                 state.settings = {
                     ...state.settings,
-                    ...sets[0],
-                    gsUrl: sets[0].gsUrl || DEFAULT_GS_URL,
+                    ...settingsList[0],
+                    gsUrl: settingsList[0].gsUrl || DEFAULT_GS_URL,
                     gsAutoSync: true
                 };
             } else {
-                state.settings.gsUrl = DEFAULT_GS_URL;
-                state.settings.gsAutoSync = true;
+                await dbPut('settings', state.settings);
             }
-            await dbPut('settings', state.settings);
-        }
 
-        // Segarkan semua paparan aktif selepas data dikemas kini (cth: selepas auto-pull)
-        function refreshActiveViews() {
-            renderCategoryBar();
-            renderPosProducts();
-            populateCategorySelects();
-
-            if (activeTab === 'dashboard') renderDashboard();
-            else if (activeTab === 'products') renderProductManagementTable();
-            else if (activeTab === 'inventory') renderInventoryTable();
-            else if (activeTab === 'reports') renderReportsPage();
-        }
-
-        // ==================== PENUNJUK STATUS AUTO-SYNC ====================
-        function setSyncBadgeState(status, label) {
-            const badge = document.getElementById('gs-sync-badge');
-            if (!badge) return;
-
-            if (status === 'syncing') {
-                badge.className = 'inline-flex items-center gap-1.5 bg-amber-400/20 border border-amber-300/50 text-amber-100 text-[11px] font-bold px-2.5 py-0.5 rounded-full';
-                badge.innerHTML = `<i class="fa-solid fa-rotate fa-spin text-amber-300"></i><span>${escapeHtml(label || 'Menyelaras...')}</span>`;
-            } else if (status === 'offline') {
-                badge.className = 'inline-flex items-center gap-1.5 bg-rose-500/25 border border-rose-300/40 text-rose-100 text-[11px] font-bold px-2.5 py-0.5 rounded-full';
-                badge.innerHTML = `<i class="fa-solid fa-cloud-slash text-rose-300"></i><span>${escapeHtml(label || 'Luar Talian')}</span>`;
+            if ((!categories || categories.length === 0) && !localStorage.getItem('74gs_initialized')) {
+                for (const cat of DEFAULT_CATEGORIES) {
+                    await dbPut('categories', cat);
+                }
+                state.categories = [...DEFAULT_CATEGORIES];
             } else {
-                badge.className = 'inline-flex items-center gap-1.5 bg-emerald-500/20 border border-emerald-300/40 text-emerald-100 text-[11px] font-bold px-2.5 py-0.5 rounded-full';
-                badge.innerHTML = `<i class="fa-solid fa-cloud-check text-emerald-300"></i><span>${escapeHtml(label || 'Auto-Sync Aktif')}</span>`;
+                state.categories = categories && categories.length > 0 ? categories : [...DEFAULT_CATEGORIES];
             }
+
+            if ((!products || products.length === 0) && !localStorage.getItem('74gs_initialized')) {
+                for (const prod of SAMPLE_PRODUCTS) {
+                    await dbPut('products', prod);
+                }
+                state.products = [...SAMPLE_PRODUCTS];
+                localStorage.setItem('74gs_initialized', 'true');
+            } else {
+                state.products = products || [];
+            }
+
+            state.transactions = (transactions || []).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
         }
 
-        // ==================== JAM & SKRIN PENUH ====================
         function startLiveClock() {
-            const update = () => {
+            const updateClock = () => {
                 const now = new Date();
-                const options = { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' };
-                document.querySelector('#live-date span').textContent = now.toLocaleDateString('ms-MY', options);
-                document.getElementById('live-clock').textContent = now.toLocaleTimeString('en-GB');
+                const dateEl = document.querySelector('#live-date span');
+                const clockEl = document.getElementById('live-clock');
+                if (dateEl) {
+                    dateEl.textContent = now.toLocaleDateString('ms-MY', {
+                        weekday: 'short',
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric'
+                    });
+                }
+                if (clockEl) {
+                    clockEl.textContent = now.toLocaleTimeString('en-GB', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit'
+                    });
+                }
             };
-            update();
-            setInterval(update, 1000);
+            updateClock();
+            setInterval(updateClock, 1000);
         }
 
         function toggleFullScreen() {
+            const btnIcon = document.querySelector('#btn-fullscreen i');
             if (!document.fullscreenElement) {
-                document.documentElement.requestFullscreen().catch(() => {
-                    showToast('Mod skrin penuh disekat oleh pelayar.', 'info');
+                document.documentElement.requestFullscreen().then(() => {
+                    if (btnIcon) btnIcon.className = 'fa-solid fa-compress text-lg';
+                }).catch(() => {
+                    showToast('Mod skrin penuh tidak disokong pada pelayar ini.', 'info');
                 });
             } else {
-                if (document.exitFullscreen) document.exitFullscreen();
+                document.exitFullscreen().then(() => {
+                    if (btnIcon) btnIcon.className = 'fa-solid fa-expand text-lg';
+                }).catch(() => {});
             }
         }
 
-        // ==================== NAVIGASI ANTARA HALAMAN ====================
+        function setSyncBadgeState(status, label) {
+            const badge = document.getElementById('gs-sync-badge');
+            if (!badge) return;
+            if (status === 'syncing') {
+                badge.className = 'inline-flex items-center gap-1.5 bg-amber-500/25 border border-amber-300/50 text-amber-100 text-[11px] font-bold px-2.5 py-0.5 rounded-full';
+                badge.innerHTML = `<i class="fa-solid fa-rotate fa-spin text-amber-300"></i><span>${escapeHtml(label)}</span>`;
+            } else if (status === 'offline') {
+                badge.className = 'inline-flex items-center gap-1.5 bg-rose-500/25 border border-rose-300/50 text-rose-100 text-[11px] font-bold px-2.5 py-0.5 rounded-full';
+                badge.innerHTML = `<i class="fa-solid fa-cloud-slash text-rose-300"></i><span>${escapeHtml(label)}</span>`;
+            } else {
+                badge.className = 'inline-flex items-center gap-1.5 bg-emerald-500/20 border border-emerald-300/40 text-emerald-100 text-[11px] font-bold px-2.5 py-0.5 rounded-full';
+                badge.innerHTML = `<i class="fa-solid fa-cloud-check text-emerald-300"></i><span>${escapeHtml(label)}</span>`;
+            }
+        }
+
         function switchTab(tabName) {
             activeTab = tabName;
-            document.querySelectorAll('.view-section').forEach(el => el.classList.add('hidden'));
-            document.getElementById(`view-${tabName}`).classList.remove('hidden');
+            document.querySelectorAll('.view-section').forEach(sec => sec.classList.add('hidden'));
+            const targetSection = document.getElementById(`view-${tabName}`);
+            if (targetSection) targetSection.classList.remove('hidden');
 
             document.querySelectorAll('.nav-btn').forEach(btn => {
-                btn.classList.remove('bg-brand-700', 'text-white', 'shadow-sm');
-                btn.classList.add('text-slate-600', 'hover:bg-slate-100');
+                btn.className = 'nav-btn btn-touch flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 py-2.5 px-2 rounded-xl font-bold text-xs sm:text-sm text-slate-600 hover:bg-slate-100';
             });
             const activeBtn = document.getElementById(`nav-${tabName}`);
-            activeBtn.classList.remove('text-slate-600', 'hover:bg-slate-100');
-            activeBtn.classList.add('bg-brand-700', 'text-white', 'shadow-sm');
+            if (activeBtn) {
+                activeBtn.className = 'nav-btn btn-touch flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 py-2.5 px-2 rounded-xl font-bold text-xs sm:text-sm bg-brand-700 text-white shadow-sm';
+            }
 
-            if (tabName === 'pos') {
-                renderCategoryBar();
+            refreshActiveViews();
+        }
+
+        function refreshActiveViews() {
+            populateCategorySelects();
+            renderCategoryBar();
+            if (activeTab === 'pos') {
                 renderPosProducts();
-            } else if (tabName === 'dashboard') {
+            } else if (activeTab === 'dashboard') {
                 renderDashboard();
-            } else if (tabName === 'products') {
-                populateCategorySelects();
+            } else if (activeTab === 'products') {
                 renderProductManagementTable();
-            } else if (tabName === 'inventory') {
+            } else if (activeTab === 'inventory') {
                 renderInventoryTable();
-            } else if (tabName === 'reports') {
+            } else if (activeTab === 'reports') {
                 renderReportsPage();
-            } else if (tabName === 'settings') {
+            } else if (activeTab === 'settings') {
                 loadSettingsToForm();
             }
         }
 
-        // ==================== HALAMAN UTAMA POS (KATEGORI & PRODUK) ====================
         function renderCategoryBar() {
-            const container = document.getElementById('pos-categories-bar');
+            const bar = document.getElementById('pos-categories-bar');
+            if (!bar) return;
+
+            const allActive = state.selectedCategory === 'ALL';
             let html = `
-                <button onclick="selectPosCategory('ALL')" 
-                    class="btn-touch shrink-0 px-4 py-2.5 rounded-xl font-bold text-sm flex items-center gap-2 transition-all shadow-sm
-                    ${state.selectedCategory === 'ALL' ? 'bg-brand-700 text-white ring-2 ring-brand-700/30' : 'bg-white text-slate-700 border border-slate-200 hover:bg-brand-50'}">
+                <button type="button" onclick="selectCategory('ALL')" 
+                    class="btn-touch shrink-0 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-all ${allActive ? 'bg-brand-700 text-white shadow-sm' : 'bg-white text-slate-700 border border-slate-200 hover:bg-brand-50'}">
                     <i class="fa-solid fa-border-all"></i>
-                    <span>Semua</span>
+                    <span>Semua (${state.products.length})</span>
                 </button>
             `;
 
-            state.categories.forEach(cat => {
-                const isSelected = state.selectedCategory === cat.name;
-                html += `
-                    <button onclick="selectPosCategory(${escapeJsAttr(cat.name)})" 
-                        class="btn-touch shrink-0 px-4 py-2.5 rounded-xl font-bold text-sm flex items-center gap-2 transition-all shadow-sm
-                        ${isSelected ? 'bg-brand-700 text-white ring-2 ring-brand-700/30' : 'bg-white text-slate-700 border border-slate-200 hover:bg-brand-50'}">
+            html += state.categories.map(cat => {
+                const isActive = state.selectedCategory === cat.name;
+                const count = state.products.filter(p => p.category === cat.name).length;
+                return `
+                    <button type="button" onclick="selectCategory(${escapeJsAttr(cat.name)})" 
+                        class="btn-touch shrink-0 px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-all ${isActive ? 'bg-brand-700 text-white shadow-sm' : 'bg-white text-slate-700 border border-slate-200 hover:bg-brand-50'}">
                         <i class="fa-solid ${escapeHtml(cat.icon || 'fa-tag')}"></i>
-                        <span>${escapeHtml(cat.name)}</span>
+                        <span>${escapeHtml(cat.name)} (${count})</span>
                     </button>
                 `;
-            });
-            container.innerHTML = html;
+            }).join('');
+
+            bar.innerHTML = html;
         }
 
-        function selectPosCategory(catName) {
-            state.selectedCategory = catName;
+        function selectCategory(categoryName) {
+            state.selectedCategory = categoryName;
             renderCategoryBar();
             renderPosProducts();
         }
@@ -1333,6 +1388,73 @@
             document.getElementById('pos-search').value = '';
             document.getElementById('btn-clear-search').classList.add('hidden');
             renderPosProducts();
+        }
+
+        // Kawalan seret (drag-to-scroll) menggunakan jari, tetikus atau roda tetikus pada senarai produk POS
+        function initPosHorizontalDrag() {
+            const slider = document.getElementById('pos-products-grid');
+            if (!slider || slider.dataset.dragReady === 'true') return;
+            slider.dataset.dragReady = 'true';
+
+            let isPointerDown = false;
+            let startX = 0;
+            let startScrollLeft = 0;
+            let hasDragged = false;
+
+            slider.addEventListener('mousedown', (e) => {
+                if (e.button !== 0) return;
+                isPointerDown = true;
+                hasDragged = false;
+                startX = e.pageX - slider.offsetLeft;
+                startScrollLeft = slider.scrollLeft;
+                slider.classList.add('is-dragging');
+            });
+
+            window.addEventListener('mousemove', (e) => {
+                if (!isPointerDown) return;
+                const x = e.pageX - slider.offsetLeft;
+                const walk = x - startX;
+                if (Math.abs(walk) > 6) {
+                    hasDragged = true;
+                }
+                if (hasDragged) {
+                    e.preventDefault();
+                    slider.scrollLeft = startScrollLeft - walk;
+                }
+            });
+
+            window.addEventListener('mouseup', () => {
+                if (!isPointerDown) return;
+                isPointerDown = false;
+                slider.classList.remove('is-dragging');
+                if (hasDragged) {
+                    setTimeout(() => { hasDragged = false; }, 50);
+                }
+            });
+
+            // Elakkan klik tidak sengaja semasa pengguna sedang menyeret kad produk
+            slider.addEventListener('click', (e) => {
+                if (hasDragged) {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    hasDragged = false;
+                }
+            }, true);
+
+            // Sokongan skrol roda tetikus secara melintang
+            slider.addEventListener('wheel', (e) => {
+                if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                    e.preventDefault();
+                    slider.scrollLeft += e.deltaY;
+                }
+            }, { passive: false });
+        }
+
+        function scrollPosShelf(direction) {
+            const slider = document.getElementById('pos-products-grid');
+            if (!slider) return;
+            const step = Math.max(240, Math.round(slider.clientWidth * 0.75));
+            slider.scrollBy({ left: direction * step, behavior: 'smooth' });
         }
 
         function renderPosProducts() {
@@ -1349,10 +1471,13 @@
                 return matchCat && matchQuery;
             });
 
+            const countEl = document.getElementById('pos-visible-count');
+            if (countEl) countEl.textContent = filtered.length;
+
             const grid = document.getElementById('pos-products-grid');
             if (filtered.length === 0) {
                 grid.innerHTML = `
-                    <div class="col-span-full flex flex-col items-center justify-center py-16 text-slate-400">
+                    <div class="w-full flex flex-col items-center justify-center py-12 px-6 text-slate-400">
                         <i class="fa-solid fa-box-open text-5xl mb-3 text-slate-300"></i>
                         <p class="font-bold text-base text-slate-600">Tiada produk dijumpai</p>
                         <p class="text-xs mt-1">Cuba kata kunci lain atau tambah produk baharu.</p>
@@ -1369,37 +1494,37 @@
 
                 return `
                     <div onclick="${outOfStock ? '' : `addToCart(${escapeJsAttr(prod.id)})`}" 
-                        class="btn-touch bg-white rounded-2xl border ${inCart ? 'border-brand-600 ring-2 ring-brand-500/30' : 'border-slate-200'} 
+                        class="btn-touch h-full bg-white rounded-2xl border-2 ${inCart ? 'border-brand-600 ring-2 ring-brand-500/30' : 'border-slate-200'} 
                         shadow-sm overflow-hidden flex flex-col justify-between transition-all relative
                         ${outOfStock ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer hover:shadow-md'}">
                         
                         <!-- Lencana Kuantiti Dalam Troli -->
-                        ${inCart ? `<div class="absolute top-2 right-2 bg-brand-600 text-white font-extrabold text-xs w-7 h-7 rounded-full flex items-center justify-center shadow-md z-10">${inCart.qty}</div>` : ''}
+                        ${inCart ? `<div class="absolute top-2.5 right-2.5 bg-brand-600 text-white font-extrabold text-sm w-8 h-8 rounded-full flex items-center justify-center shadow-md z-10">${inCart.qty}</div>` : ''}
                         
                         <!-- Lencana Stok -->
-                        <div class="absolute top-2 left-2 z-10">
+                        <div class="absolute top-2.5 left-2.5 z-10">
                             ${outOfStock 
-                                ? `<span class="bg-rose-600 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-full shadow">HABIS</span>`
+                                ? `<span class="bg-rose-600 text-white text-xs font-extrabold px-2.5 py-0.5 rounded-full shadow">HABIS</span>`
                                 : lowStock 
-                                    ? `<span class="bg-amber-500 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-full shadow">Baki: ${prod.stock}</span>`
-                                    : `<span class="bg-slate-900/60 backdrop-blur-xs text-white text-[10px] font-semibold px-2 py-0.5 rounded-full">Stok: ${prod.stock}</span>`
+                                    ? `<span class="bg-amber-500 text-white text-xs font-extrabold px-2.5 py-0.5 rounded-full shadow">Baki: ${prod.stock}</span>`
+                                    : `<span class="bg-slate-900/65 backdrop-blur-xs text-white text-xs font-semibold px-2.5 py-0.5 rounded-full">Stok: ${prod.stock}</span>`
                             }
                         </div>
 
                         <!-- Gambar Produk -->
-                        <div class="aspect-[4/3] w-full bg-slate-100 overflow-hidden">
-                            <img src="${imgSrc}" alt="${escapeHtml(prod.name)}" class="w-full h-full object-cover" loading="lazy">
+                        <div class="h-28 sm:h-32 w-full bg-slate-100 overflow-hidden shrink-0">
+                            <img src="${imgSrc}" alt="${escapeHtml(prod.name)}" draggable="false" class="w-full h-full object-cover" loading="lazy">
                         </div>
 
-                        <!-- Maklumat Nama & Harga -->
-                        <div class="p-3 flex-1 flex flex-col justify-between">
+                        <!-- Maklumat Nama & Harga (Saiz Lebih Besar & Jelas) -->
+                        <div class="p-3.5 flex-1 flex flex-col justify-between min-h-0">
                             <div>
-                                <span class="text-[10px] font-bold uppercase tracking-wider text-brand-700">${escapeHtml(prod.category)}</span>
-                                <h3 class="font-bold text-slate-800 text-sm leading-snug line-clamp-2 mt-0.5">${escapeHtml(prod.name)}</h3>
+                                <span class="text-xs font-bold uppercase tracking-wider text-brand-700 block truncate">${escapeHtml(prod.category)}</span>
+                                <h3 class="font-extrabold text-slate-800 text-sm sm:text-base leading-snug line-clamp-2 mt-0.5">${escapeHtml(prod.name)}</h3>
                             </div>
-                            <div class="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between">
-                                <span class="font-display font-extrabold text-base text-brand-700">${formatCurrency(prod.price)}</span>
-                                <span class="w-7 h-7 rounded-lg bg-brand-50 text-brand-700 flex items-center justify-center text-xs">
+                            <div class="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                                <span class="font-display font-extrabold text-base sm:text-lg text-brand-700">${formatCurrency(prod.price)}</span>
+                                <span class="w-8 h-8 rounded-xl bg-brand-50 text-brand-700 flex items-center justify-center text-sm shrink-0">
                                     <i class="fa-solid fa-plus"></i>
                                 </span>
                             </div>
@@ -1839,32 +1964,64 @@
             document.getElementById('modal-product').classList.add('hidden');
         }
 
+        // Pastikan saiz data gambar sentiasa di bawah had sel Google Sheets (maksimum 50,000 aksara)
+        function compressImageDataUrl(dataUrl, maxChars = 45000) {
+            return new Promise((resolve) => {
+                if (!dataUrl || typeof dataUrl !== 'string') {
+                    resolve('');
+                    return;
+                }
+                if (dataUrl.length <= maxChars || !dataUrl.startsWith('data:image/') || dataUrl.startsWith('data:image/svg+xml')) {
+                    resolve(dataUrl);
+                    return;
+                }
+
+                const img = new Image();
+                img.onload = function() {
+                    const canvas = document.createElement('canvas');
+                    const ctx = canvas.getContext('2d');
+                    let width = Math.min(300, img.width);
+                    let quality = 0.72;
+                    let result = dataUrl;
+
+                    for (let attempt = 0; attempt < 6; attempt++) {
+                        const scale = width / img.width;
+                        canvas.width = Math.max(80, Math.round(width));
+                        canvas.height = Math.max(80, Math.round(img.height * scale));
+                        ctx.clearRect(0, 0, canvas.width, canvas.height);
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                        result = canvas.toDataURL('image/jpeg', quality);
+
+                        if (result.length <= maxChars) break;
+                        quality = Math.max(0.35, quality - 0.1);
+                        width = Math.round(width * 0.8);
+                    }
+
+                    resolve(result.length <= maxChars ? result : '');
+                };
+                img.onerror = () => resolve('');
+                img.src = dataUrl;
+            });
+        }
+
         function handleProductImageUpload(event) {
             const file = event.target.files[0];
             if (!file) return;
 
             const reader = new FileReader();
-            reader.onload = function(e) {
-                const img = new Image();
-                img.onload = function() {
-                    const canvas = document.createElement('canvas');
-                    const MAX_WIDTH = 400;
-                    const scale = MAX_WIDTH / img.width;
-                    canvas.width = MAX_WIDTH;
-                    canvas.height = img.height * scale;
+            reader.onload = async function(e) {
+                const compressedDataUrl = await compressImageDataUrl(e.target.result, 45000);
+                if (!compressedDataUrl) {
+                    showToast('Gagal memproses gambar produk.', 'error');
+                    return;
+                }
 
-                    const ctx = canvas.getContext('2d');
-                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                    
-                    const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.8);
-                    state.tempProductImage = compressedDataUrl;
+                state.tempProductImage = compressedDataUrl;
 
-                    const preview = document.getElementById('prod-image-preview');
-                    preview.src = compressedDataUrl;
-                    preview.classList.remove('hidden');
-                    document.getElementById('prod-image-placeholder').classList.add('hidden');
-                };
-                img.src = e.target.result;
+                const preview = document.getElementById('prod-image-preview');
+                preview.src = compressedDataUrl;
+                preview.classList.remove('hidden');
+                document.getElementById('prod-image-placeholder').classList.add('hidden');
             };
             reader.readAsDataURL(file);
         }
@@ -2407,6 +2564,19 @@
             return state.settings.gsUrl || DEFAULT_GS_URL;
         }
 
+        // Sediakan senarai produk termasuk gambar yang telah dimampatkan untuk dihantar ke Google Sheets
+        async function prepareProductsForGoogleSheet(productsList) {
+            return Promise.all(
+                productsList.map(async (p) => {
+                    const safeImage = await compressImageDataUrl(p.image, 45000);
+                    return {
+                        ...p,
+                        image: safeImage
+                    };
+                })
+            );
+        }
+
         // Auto-Push Transaksi Jualan + Kemaskini Stok Produk Terjual
         async function pushTransactionToGoogleSheet(tx, updatedProducts) {
             const targetUrl = getGoogleSheetUrl();
@@ -2414,14 +2584,13 @@
 
             setSyncBadgeState('syncing', 'Menghantar Jualan...');
             try {
-                // Buang data gambar base64 supaya payload ringan dan pantas ke Google Sheet
-                const cleanProducts = updatedProducts.map(({ image, ...rest }) => rest);
+                const syncedProducts = await prepareProductsForGoogleSheet(updatedProducts);
                 const res = await fetch(targetUrl, {
                     method: 'POST',
                     body: JSON.stringify({
                         action: 'recordTransaction',
                         transaction: tx,
-                        updatedProducts: cleanProducts
+                        updatedProducts: syncedProducts
                     })
                 });
                 if (!res.ok) throw new Error('Ralat rangkaian');
@@ -2432,23 +2601,23 @@
             }
         }
 
-        // Auto-Push Katalog (Produk, Stok & Kategori) ke Google Sheets
+        // Auto-Push Katalog (Produk, Gambar, Stok & Kategori) ke Google Sheets
         async function syncAllToGoogleSheet(isSilent = true) {
             const targetUrl = getGoogleSheetUrl();
             if (!targetUrl) return;
 
             setSyncBadgeState('syncing', 'Menghantar Data...');
             if (!isSilent) {
-                showToast('Menghantar semua produk & kategori ke Google Sheet...', 'info');
+                showToast('Menghantar semua produk, gambar & kategori ke Google Sheet...', 'info');
             }
 
             try {
-                const cleanProducts = state.products.map(({ image, ...rest }) => rest);
+                const syncedProducts = await prepareProductsForGoogleSheet(state.products);
                 const res = await fetch(targetUrl, {
                     method: 'POST',
                     body: JSON.stringify({
                         action: 'syncAll',
-                        products: cleanProducts,
+                        products: syncedProducts,
                         categories: state.categories
                     })
                 });
@@ -2456,7 +2625,7 @@
                 if (data && data.status === 'success') {
                     setSyncBadgeState('online', 'Auto-Sync Aktif');
                     if (!isSilent) {
-                        showToast('Semua produk & stok berjaya dihantar ke Google Sheet!', 'success');
+                        showToast('Semua produk, gambar & stok berjaya dihantar ke Google Sheet!', 'success');
                     }
                 } else {
                     throw new Error((data && data.message) ? data.message : 'Respon tidak sah');
@@ -2470,7 +2639,7 @@
             }
         }
 
-        // Auto-Pull Produk, Stok & Kategori Terkini dari Google Sheets sambil Mengekalkan Gambar Tempatan
+        // Auto-Pull Produk, Gambar, Stok & Kategori Terkini dari Google Sheets
         async function pullFromGoogleSheet(isSilent = true) {
             const targetUrl = getGoogleSheetUrl();
             if (!targetUrl || isPullingFromSheet) return;
@@ -2503,7 +2672,7 @@
                     }
                 }
 
-                // 2. Kemaskini Produk & Stok dalam IndexedDB sambil mengekalkan gambar tempatan sedia ada
+                // 2. Kemaskini Produk, Stok & Gambar dalam IndexedDB (guna gambar dari Google Sheets jika ada, kekalkan gambar tempatan jika kosong)
                 if (Array.isArray(data.products) && data.products.length > 0) {
                     const localImageMap = new Map();
                     state.products.forEach(p => {
@@ -2516,7 +2685,22 @@
                     for (const remoteProd of data.products) {
                         if (!remoteProd || !remoteProd.id) continue;
                         const prodId = String(remoteProd.id);
-                        const existingLocalImage = localImageMap.get(prodId);
+                        const existingLocalImage = localImageMap.get(prodId) || null;
+                        const remoteImage = (typeof remoteProd.image === 'string' && remoteProd.image.trim() !== '')
+                            ? remoteProd.image.trim()
+                            : null;
+
+                        const isRemoteCustomPhoto = remoteImage && !remoteImage.startsWith('data:image/svg+xml');
+                        const isLocalCustomPhoto = existingLocalImage && !existingLocalImage.startsWith('data:image/svg+xml');
+
+                        let finalImage;
+                        if (isRemoteCustomPhoto) {
+                            finalImage = remoteImage;
+                        } else if (isLocalCustomPhoto) {
+                            finalImage = existingLocalImage;
+                        } else {
+                            finalImage = remoteImage || existingLocalImage || createProductPlaceholderSVG(remoteProd.name || 'Produk', '#059669', '📦');
+                        }
 
                         const mergedProd = {
                             id: prodId,
@@ -2527,7 +2711,7 @@
                             cost: parseFloat(remoteProd.cost) || 0,
                             stock: Math.max(0, parseInt(remoteProd.stock, 10) || 0),
                             unit: String(remoteProd.unit || 'pcs'),
-                            image: existingLocalImage || createProductPlaceholderSVG(remoteProd.name || 'Produk', '#059669', '📦')
+                            image: finalImage
                         };
                         await dbPut('products', mergedProd);
                     }
